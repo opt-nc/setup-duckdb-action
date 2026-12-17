@@ -20,7 +20,7 @@
     "typescript": "^7.0.2",
     "@semantic-release/exec": "8.0.0",
     "@semantic-release/git": "11.0.1",
-    "@semantic-release/release-notes-generator": "14.1.1",
+    "@semantic-release/release-notes-generator": "15.0.1",
     "conventional-changelog-conventionalcommits": "9.3.1"
   }
 }
