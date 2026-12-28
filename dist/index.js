@@ -3713,9 +3713,21 @@ function merge(...objs) {
       continue;
     }
 
-    forEach(source, assignValue);
+    if (typeof source !== 'object' || isArray(source)) {
+      forEach(source, assignValue);
+      continue;
+    }
 
-    if (typeof source !== 'object' || isArray(source) || !Object.getOwnPropertySymbols) {
+    // Same as forEach() for a non-Buffer object, without its per-call
+    // options object and repeated Buffer check on this recursive hot path.
+    // forEach's allOwnKeys option is not mirrored here; keep this loop in
+    // sync if forEach's plain-object iteration ever changes.
+    const keys = Object.keys(source);
+    for (let j = 0, len = keys.length; j < len; j++) {
+      assignValue(source[keys[j]], keys[j]);
+    }
+
+    if (!Object.getOwnPropertySymbols) {
       continue;
     }
 
@@ -4081,10 +4093,19 @@ function isSpecCompliantForm(thing) {
  * Recursively converts an object to a JSON-compatible object, handling circular references and Buffers.
  *
  * @param {Object} obj - The object to convert.
+ * @param {Function} [replacer] - Optional `(value, key) => value` function, called for each
+ *   child value before it is visited. Its return value is serialized in place of the
+ *   original. `key` is the property name for object properties, the index for array
+ *   elements, and `undefined` for Set elements. It is not called for the root value, or
+ *   for the children of a Buffer or of an object with a `toJSON` method, because those
+ *   are returned unchanged without being walked. A value that is not a function is
+ *   ignored, so `toJSONObject` can still be passed as an `Array.prototype.map`
+ *   callback, which receives the element index as its second argument.
  * @returns {Object} The JSON-compatible object.
  */
-const toJSONObject = (obj) => {
+const toJSONObject = (obj, replacer) => {
   const visited = new WeakSet();
+  const replace = isFunction(replacer) ? replacer : null;
 
   const visit = (source) => {
     if (isObject(source)) {
@@ -4106,14 +4127,14 @@ const toJSONObject = (obj) => {
         if (isSet(source)) {
           target = [];
           for (const value of source) {
-            const reducedValue = visit(value);
+            const reducedValue = visit(replace ? replace(value, undefined) : value);
             !isUndefined(reducedValue) && target.push(reducedValue);
           }
         } else {
           target = isArray(source) ? [] : {};
 
           forEach(source, (value, key) => {
-            const reducedValue = visit(value);
+            const reducedValue = visit(replace ? replace(value, key) : value);
             !isUndefined(reducedValue) && (target[key] = reducedValue);
           });
         }
@@ -4915,28 +4936,177 @@ utils.freezeMethods(AxiosHeaders);
 
 const REDACTED = '[REDACTED ****]';
 
+// A Node agent keeps `sockets`, `freeSockets`, and `requests` maps whose
+// sockets and requests share subgraphs, most of all Node's timer lists when a
+// `timeout` is set. The snapshot walk serializes a shared subgraph once for
+// every path that reaches it, so a logged AxiosError could grow without bound
+// and exhaust the heap (#11145). During serialization, without mutating the
+// live config, a bounded '[Name]' label replaces:
+// - a class instance stored under an httpAgent/httpsAgent key at any depth;
+// - any other reference, under any key or in an array or Set, to the agent
+//   stored as an own data property at config.httpAgent or config.httpsAgent;
+// - an object under any key that has the shape of a Node agent: an
+//   addRequest() method and own sockets, freeSockets, and requests data
+//   properties, such as the agent of a request reached through a stream
+//   passed as `data`. The shape check never invokes a getter.
+// Under the agent keys, plain objects, arrays, Date, RegExp, URLSearchParams,
+// and values with their own or an inherited toJSON keep their usual
+// serialization; other class instances, including Map, Set, and typed arrays,
+// are labeled. A value with a toJSON method is never labeled by its shape.
+// Agents set through a getter or inherited by the config are not collected
+// for the identity check; the value at an agent key is inspected (no getter
+// runs) even when that key is redacted.
+const AGENT_KEYS = ['httpAgent', 'httpsAgent'];
+const MAX_AGENT_LABEL_LENGTH = 100;
+
+// The prototype walks below stop at an object they have already visited, so a
+// Proxy whose getPrototypeOf trap returns a cycle cannot loop forever.
 function hasOwnOrPrototypeToJSON(source) {
   if (utils.hasOwnProp(source, 'toJSON')) {
     return true;
   }
 
+  const seen = new Set([source]);
   let prototype = Object.getPrototypeOf(source);
 
-  while (prototype && prototype !== Object.prototype) {
+  // Hooks on the shared built-in prototypes come from prototype pollution, not
+  // from the value's own class, so they are never used.
+  while (
+    prototype &&
+    prototype !== Object.prototype &&
+    prototype !== Array.prototype &&
+    !seen.has(prototype)
+  ) {
     if (utils.hasOwnProp(prototype, 'toJSON')) {
       return true;
     }
 
+    seen.add(prototype);
     prototype = Object.getPrototypeOf(prototype);
   }
 
   return false;
 }
 
+function isAgentLike(value) {
+  if (!utils.isObject(value)) {
+    return false;
+  }
+
+  try {
+    return !(
+      utils.isPlainObject(value) ||
+      utils.isArray(value) ||
+      hasOwnOrPrototypeToJSON(value) ||
+      utils.isDate(value) ||
+      utils.isRegExp(value) ||
+      utils.isURLSearchParams(value)
+    );
+  } catch (e) {
+    // an object that cannot be inspected is labeled rather than walked
+    return true;
+  }
+}
+
+// Return the value of a data property found on `source` (or, with
+// `inherited`, on its prototype chain) without invoking an accessor. A missing
+// key or an accessor gives undefined.
+function readDataProperty(source, key, inherited) {
+  const seen = new Set();
+  let target = source;
+
+  while (target && !seen.has(target)) {
+    seen.add(target);
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+
+    if (descriptor) {
+      return 'value' in descriptor ? descriptor.value : undefined;
+    }
+
+    if (!inherited) {
+      return undefined;
+    }
+
+    target = Object.getPrototypeOf(target);
+  }
+
+  return undefined;
+}
+
+// The pool maps are own data properties of every Node agent instance, so a
+// polluted Object.prototype cannot make an ordinary object match. The check
+// reads property descriptors only, so no getter runs, including one on a key
+// that `redact` will mask.
+function hasAgentShape(value) {
+  try {
+    return (
+      utils.isObject(readDataProperty(value, 'sockets')) &&
+      utils.isObject(readDataProperty(value, 'freeSockets')) &&
+      utils.isObject(readDataProperty(value, 'requests')) &&
+      utils.isFunction(readDataProperty(value, 'addRequest', true)) &&
+      !utils.isPlainObject(value) &&
+      !hasOwnOrPrototypeToJSON(value)
+    );
+  } catch (e) {
+    // an object that cannot be inspected keeps its usual serialization
+    return false;
+  }
+}
+
+function agentLabel(value) {
+  let name;
+  try {
+    const ctor = value.constructor;
+    name = ctor && ctor.name;
+  } catch (e) {
+    // a throwing constructor or name accessor still gets the generic label
+  }
+  const isUsableName =
+    typeof name === 'string' && name.length > 0 && name.length <= MAX_AGENT_LABEL_LENGTH;
+  return `[${isUsableName ? name : 'Agent'}]`;
+}
+
+// Collect the agents set directly on the config so other references to the
+// same instance are labeled too. Only own data properties are read, so no
+// getter runs here.
+function createAgentReplacer(config) {
+  const knownAgents = new Set();
+
+  if (utils.isObject(config)) {
+    for (const key of AGENT_KEYS) {
+      let descriptor;
+      try {
+        descriptor = Object.getOwnPropertyDescriptor(config, key);
+      } catch (e) {
+        // a config whose own properties cannot be read is still serialized
+        continue;
+      }
+      if (descriptor && 'value' in descriptor && isAgentLike(descriptor.value)) {
+        knownAgents.add(descriptor.value);
+      }
+    }
+  }
+
+  return (value, key) => {
+    if (
+      utils.isObject(value) &&
+      (knownAgents.has(value) ||
+        (AGENT_KEYS.includes(key) && isAgentLike(value)) ||
+        hasAgentShape(value))
+    ) {
+      return agentLabel(value);
+    }
+
+    return value;
+  };
+}
+
 // Build a plain-object snapshot of `config` and replace the value of any key
-// (case-insensitive) listed in `redactKeys` with REDACTED. Walks through arrays
-// and AxiosHeaders, and short-circuits on circular references.
-function redactConfig(config, redactKeys) {
+// (case-insensitive) listed in `redactKeys` with REDACTED, without reading that
+// key's value. Walks through arrays and AxiosHeaders, passes every other child
+// through `replaceAgent` before visiting it, and short-circuits on circular
+// references.
+function redactConfig(config, redactKeys, replaceAgent) {
   const lowerKeys = new Set(redactKeys.map((k) => String(k).toLowerCase()));
   const seen = [];
 
@@ -4955,7 +5125,7 @@ function redactConfig(config, redactKeys) {
     if (utils.isArray(source)) {
       result = [];
       source.forEach((v, i) => {
-        const reducedValue = visit(v);
+        const reducedValue = visit(replaceAgent(v, i));
         if (!utils.isUndefined(reducedValue)) {
           result[i] = reducedValue;
         }
@@ -4967,8 +5137,10 @@ function redactConfig(config, redactKeys) {
       }
 
       result = Object.create(null);
-      for (const [key, value] of Object.entries(source)) {
-        const reducedValue = lowerKeys.has(key.toLowerCase()) ? REDACTED : visit(value);
+      for (const key of Object.keys(source)) {
+        const reducedValue = lowerKeys.has(key.toLowerCase())
+          ? REDACTED
+          : visit(replaceAgent(source[key], key));
         if (!utils.isUndefined(reducedValue)) {
           result[key] = reducedValue;
         }
@@ -4980,6 +5152,280 @@ function redactConfig(config, redactKeys) {
   };
 
   return visit(config);
+}
+
+// A response body is parsed server data, so a plain object carrying
+// `isAxiosError: true` is not treated as an error. Only real errors are. The
+// internal `[[ErrorData]]` check also matches an error from another realm (an
+// iframe or a `vm` context), which fails `instanceof` here.
+function isAxiosErrorLike(value) {
+  if (value instanceof AxiosError) {
+    return true;
+  }
+  if (!(value instanceof Error) && Object.prototype.toString.call(value) !== '[object Error]') {
+    return false;
+  }
+  return utils.hasOwnProp(value, 'isAxiosError') && value.isAxiosError === true;
+}
+
+function isUnsafeSnapshotKey(key) {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+// Response bodies are controlled by the server, so the snapshot only walks this
+// many levels deep. Deeper values are omitted, like cyclic back-edges, which
+// keeps `toJSON()` well clear of the call stack limit.
+const MAX_SNAPSHOT_DEPTH = 100;
+
+// Binary bodies are omitted rather than copied byte by byte into the snapshot.
+function isBinarySnapshotValue(value) {
+  return (
+    utils.isArrayBuffer(value) ||
+    utils.isArrayBufferView(value) ||
+    utils.isBlob(value) ||
+    utils.isFile(value)
+  );
+}
+
+// Arrays keep their prototype so callers can still use array methods on the
+// snapshot. A non-enumerable own `toJSON` set to undefined shadows any hook a
+// polluted `Array.prototype` or `Object.prototype` adds, and `JSON.stringify`
+// ignores it because it is not a function.
+function createSnapshotArray(length) {
+  const array = new Array(length);
+  Object.defineProperty(array, 'toJSON', { __proto__: null, value: undefined });
+  return array;
+}
+
+// Define each element as an own property, so neither an accessor nor a value
+// that a polluted `Array.prototype` adds at that index is ever used.
+function setSnapshotElement(array, index, value) {
+  Object.defineProperty(array, index, {
+    __proto__: null,
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+// Iterate Sets with the built-in iterator, so a subclass cannot substitute its own.
+// It checks the internal Set slot itself, so it also accepts a Set created in
+// another realm (an iframe or a `vm` context) and throws for a lookalike.
+const setValues = typeof Set !== 'undefined' ? Set.prototype.values : null;
+
+// `valueOf` of each boxed primitive type, read once. Calling one on a value
+// without the matching internal slot throws, so a spoofed `Symbol.toStringTag`
+// cannot pass an ordinary object off as a boxed primitive.
+const boxedPrimitiveValueOf = {
+  '[object Number]': Number.prototype.valueOf,
+  '[object String]': String.prototype.valueOf,
+  '[object Boolean]': Boolean.prototype.valueOf,
+};
+if (utils.isFunction(utils.global.BigInt)) {
+  boxedPrimitiveValueOf['[object BigInt]'] = utils.global.BigInt.prototype.valueOf;
+}
+
+// Return `{ value }` with the primitive inside a boxed `Number`, `String`,
+// `Boolean` or `BigInt` object, as `JSON.stringify` unwraps them, or undefined.
+function unboxPrimitive(value) {
+  const valueOf = boxedPrimitiveValueOf[Object.prototype.toString.call(value)];
+  if (!valueOf) {
+    return undefined;
+  }
+  try {
+    return { value: valueOf.call(value) };
+  } catch (err) {
+    return undefined;
+  }
+}
+
+// Cycle-safe plain snapshot for error response payloads. Expands custom `toJSON`
+// hooks (on plain objects too) before applying `redact` keys so secrets cannot
+// bypass redaction. Like `JSON.stringify`, a hook is called with its property
+// key, a `toJSON` result is not expanded a second time, a hook returning its
+// own object serializes that object's fields, boxed primitives are unwrapped,
+// and a dropped array element becomes `null` so later elements keep their
+// index. Functions (including `toJSON` hooks) and symbols are dropped and
+// bigints become strings, so the snapshot is always safe to `JSON.stringify`.
+// Axios errors, streams and binary bodies are omitted. Objects in the snapshot
+// have a null prototype and arrays shadow `toJSON`, so a polluted prototype
+// hook cannot run when a logger stringifies the snapshot. Returns undefined instead of throwing when the value
+// cannot be read (for example, a throwing getter).
+function snapshotErrorResponseValue(source, rootKey, redactKeys) {
+  const lowerKeys = new Set((redactKeys || []).map((k) => String(k).toLowerCase()));
+  // The ancestors being walked. A Set, not an array, so an index setter that a
+  // polluted `Array.prototype` adds cannot drop entries and hide a cycle.
+  const seen = new Set();
+
+  const visit = (value, key, depth, isToJSONResult) => {
+    if (typeof value === 'bigint') {
+      return value.toString();
+    }
+    if (typeof value === 'function' || typeof value === 'symbol') {
+      return undefined;
+    }
+    if (value === null || typeof value !== 'object') {
+      return value;
+    }
+    if (
+      depth > MAX_SNAPSHOT_DEPTH ||
+      isBinarySnapshotValue(value) ||
+      utils.isStream(value) ||
+      utils.isReadableStream(value) ||
+      isAxiosErrorLike(value) ||
+      seen.has(value)
+    ) {
+      return undefined;
+    }
+
+    // Only hooks on the value or its own prototype chain are used, so a
+    // polluted `Object.prototype.toJSON` is never called. The property is read
+    // once, so a getter cannot return a different hook from the one checked.
+    let hook;
+    if (!isToJSONResult && hasOwnOrPrototypeToJSON(value)) {
+      try {
+        hook = value.toJSON;
+      } catch (err) {
+        return undefined;
+      }
+    }
+
+    if (utils.isFunction(hook)) {
+      let expanded;
+      try {
+        expanded = hook.call(value, key);
+      } catch (err) {
+        return undefined;
+      }
+      // A hook that returns its own object falls through and serializes that
+      // object's fields. Otherwise keep the source in `seen` while walking the
+      // result, so a result that points back at it is treated as a cycle.
+      if (expanded !== value) {
+        seen.add(value);
+        const result = visit(expanded, key, depth, true);
+        seen.delete(value);
+        return result;
+      }
+    }
+
+    const unboxed = unboxPrimitive(value);
+    if (unboxed) {
+      return visit(unboxed.value, key, depth, true);
+    }
+
+    let setIterator;
+    if (
+      setValues &&
+      (value instanceof Set || Object.prototype.toString.call(value) === '[object Set]')
+    ) {
+      try {
+        setIterator = setValues.call(value);
+      } catch (err) {
+        // Not a real Set: serialize its fields like any other object.
+      }
+    }
+
+    seen.add(value);
+
+    // Like `JSON.stringify`, a dropped array element becomes `null` so the
+    // elements after it keep their index.
+    // An index listed in `redact` is redacted, as an object key with the same
+    // name would be.
+    const toElement = (element, index) => {
+      const elementKey = String(index);
+      if (lowerKeys.has(elementKey)) {
+        return REDACTED;
+      }
+      const reducedValue = visit(element, elementKey, depth + 1, false);
+      return utils.isUndefined(reducedValue) ? null : reducedValue;
+    };
+
+    let result;
+    if (setIterator) {
+      result = createSnapshotArray(0);
+      for (const element of setIterator) {
+        setSnapshotElement(result, result.length, toElement(element, result.length));
+      }
+    } else if (utils.isArray(value)) {
+      // Walk the indices directly rather than through an overridable
+      // `forEach`, as `JSON.stringify` does. A hole becomes an own `null`,
+      // which is what `JSON.stringify` writes for it, so the snapshot never
+      // reads an inherited value at that index.
+      result = createSnapshotArray(value.length);
+      for (let i = 0; i < result.length; i++) {
+        setSnapshotElement(result, i, utils.hasOwnProp(value, i) ? toElement(value[i], i) : null);
+      }
+    } else {
+      result = Object.create(null);
+      for (const [entryKey, nested] of Object.entries(value)) {
+        if (isUnsafeSnapshotKey(entryKey)) {
+          continue;
+        }
+        const reducedValue = lowerKeys.has(entryKey.toLowerCase())
+          ? REDACTED
+          : visit(nested, entryKey, depth + 1, false);
+        if (!utils.isUndefined(reducedValue)) {
+          result[entryKey] = reducedValue;
+        }
+      }
+    }
+
+    seen.delete(value);
+    return result;
+  };
+
+  try {
+    return visit(source, rootKey, 0, false);
+  } catch (err) {
+    return undefined;
+  }
+}
+
+// Build a plain-object snapshot of the error `response` without `config` or
+// `request` references that would re-introduce circular JSON issues (#4836).
+function serializeErrorResponse(response, redactKeys) {
+  if (!response || typeof response !== 'object') {
+    return undefined;
+  }
+
+  const keys = utils.isArray(redactKeys) ? redactKeys : [];
+  const lowerKeys = new Set(keys.map((k) => String(k).toLowerCase()));
+  const snapshot = Object.create(null);
+
+  // `status` is never redacted: the error already exposes it as `status`, and
+  // its message usually includes it.
+  if (utils.hasOwnProp(response, 'status')) {
+    snapshot.status = response.status;
+  }
+
+  if (utils.hasOwnProp(response, 'statusText')) {
+    snapshot.statusText = lowerKeys.has('statustext') ? REDACTED : response.statusText;
+  }
+
+  if (utils.hasOwnProp(response, 'headers') && response.headers != null) {
+    if (lowerKeys.has('headers')) {
+      snapshot.headers = REDACTED;
+    } else {
+      const serializedHeaders = snapshotErrorResponseValue(response.headers, 'headers', keys);
+      if (!utils.isUndefined(serializedHeaders)) {
+        snapshot.headers = serializedHeaders;
+      }
+    }
+  }
+
+  if (utils.hasOwnProp(response, 'data')) {
+    if (lowerKeys.has('data')) {
+      snapshot.data = REDACTED;
+    } else {
+      const serializedData = snapshotErrorResponseValue(response.data, 'data', keys);
+      if (!utils.isUndefined(serializedData)) {
+        snapshot.data = serializedData;
+      }
+    }
+  }
+
+  return snapshot;
 }
 
 function stringifySafely(value) {
@@ -5144,12 +5590,18 @@ class AxiosError extends Error {
     // existing serialization behavior unchanged.
     const config = this.config;
     const redactKeys = config && utils.hasOwnProp(config, 'redact') ? config.redact : undefined;
+    const replaceAgent = createAgentReplacer(config);
     const serializedConfig =
       utils.isArray(redactKeys) && redactKeys.length > 0
-        ? redactConfig(config, redactKeys)
-        : utils.toJSONObject(config);
+        ? redactConfig(config, redactKeys, replaceAgent)
+        : utils.toJSONObject(config, replaceAgent);
 
-    return {
+    const serializeResponse =
+      config &&
+      utils.hasOwnProp(config, 'serializeErrorResponse') &&
+      config.serializeErrorResponse === true;
+
+    const json = {
       // Standard
       message: this.message,
       name: this.name,
@@ -5166,6 +5618,23 @@ class AxiosError extends Error {
       code: this.code,
       status: this.status,
     };
+
+    if (serializeResponse) {
+      // Loggers call toJSON() while handling an error, so a response that
+      // cannot be read or snapshotted is left out instead of throwing.
+      let serializedResponse;
+      try {
+        const response = this.response;
+        serializedResponse = response ? serializeErrorResponse(response, redactKeys) : undefined;
+      } catch (err) {
+        serializedResponse = undefined;
+      }
+      if (serializedResponse !== undefined) {
+        json.response = serializedResponse;
+      }
+    }
+
+    return json;
   }
 }
 
@@ -6716,7 +7185,7 @@ var follow_redirects = __nccwpck_require__(1573);
 ;// external "zlib"
 const external_zlib_namespaceObject = require("zlib");
 ;// ./node_modules/axios/lib/env/data.js
-const VERSION = "1.22.0";
+const VERSION = "1.23.0";
 ;// ./node_modules/axios/lib/helpers/parseProtocol.js
 
 
@@ -8257,6 +8726,17 @@ const http_isHttps = /https:?/;
 // the request currently owning that socket across keep-alive reuse (issue #10780).
 const kAxiosSocketListener = Symbol('axios.http.socketListener');
 const kAxiosCurrentReq = Symbol('axios.http.currentReq');
+const kAxiosDestroyCleanup = Symbol('axios.http.destroyCleanup');
+
+// Releases socket ownership when a keep-alive agent takes the socket back. The
+// request's 'close' listener does this too, but follow-redirects does not emit
+// 'close' after a successful response, so without this a pooled socket would
+// keep the finished request (and everything it references) reachable until the
+// socket is reused or closed. A request that reuses the socket only receives
+// its 'socket' event on a later tick, so this never clears the next owner.
+function releaseSocketOwner() {
+  this[kAxiosCurrentReq] = null;
+}
 
 // A shared listener avoids retaining an adapter context for the lifetime of a
 // pooled socket. EventEmitter invokes listeners with `this` set to the emitter.
@@ -9410,6 +9890,7 @@ const http2Transport = {
       }
       let transport;
       let isNativeTransport = false;
+      let isFollowRedirectsTransport = false;
       const isHttpsRequest = http_isHttps.test(options.protocol);
       // Don't clobber a CONNECT-tunneling agent installed by setProxy() for an
       // HTTPS target.
@@ -9510,6 +9991,7 @@ const http2Transport = {
           }
           setRedirectDefaults(options);
           transport = isHttpsRequest ? httpsFollow : httpFollow;
+          isFollowRedirectsTransport = true;
         }
       }
 
@@ -9585,6 +10067,43 @@ const http2Transport = {
         if (req.destroyed) return;
 
         const streams = [res];
+
+        // follow-redirects clears the request-level timeout once the response
+        // headers arrive, but leaves a socket timeout that destroys the socket
+        // without reporting the configured timeout (see #11533). Attach a
+        // timeout listener to the response socket so a stalled body rejects
+        // with ECONNABORTED/ETIMEDOUT instead of "stream has been aborted". For
+        // a streamed response the promise has already resolved, so the abort
+        // listener below destroys the response stream with the timeout error.
+        //
+        // This works because follow-redirects' timeout listener calls
+        // socket.destroy(), which defers the socket's 'close', and so the
+        // response's 'aborted' event, to a later tick. The timeout error
+        // therefore settles the request first, whichever listener runs first.
+        // Recheck this when upgrading follow-redirects.
+        //
+        // Once the whole body has arrived, the server is no longer stalling:
+        // a consumer that reads the body slowly (a late-read stream, or
+        // maxRate throttling) must not be timed out, so the listener ignores
+        // a timeout after res.complete is set.
+        //
+        // The listener is removed once the response finishes rather than on
+        // 'close' alone: on Node.js 12 a keep-alive response does not emit
+        // 'close' before the socket is reused, which would leave a stale
+        // listener on the pooled socket for every reuse.
+        if (isFollowRedirectsTransport && rawTimeout && res.socket) {
+          const responseSocket = res.socket;
+          const onResponseTimeout = function onResponseTimeout() {
+            if (res.complete) return;
+            abort(createTimeoutError(timeoutString));
+          };
+
+          responseSocket.once('timeout', onResponseTimeout);
+          const offResponseFinished = external_stream_.finished(res, () => {
+            offResponseFinished();
+            responseSocket.removeListener('timeout', onResponseTimeout);
+          });
+        }
 
         const responseLength = utils.toFiniteNumber(res.headers['content-length']);
 
@@ -9794,6 +10313,12 @@ const http2Transport = {
       // pool, causing an idle-pool 'error' to be attributed to a closed req.
       const boundSockets = new Set();
 
+      // follow-redirects' setTimeout adds a socket 'timeout' listener that must be
+      // removed before the socket returns to the pool. Without a configured timeout,
+      // the built-in follow-redirects transport resets the socket timeout on the
+      // socket itself instead of through that setTimeout (#11440).
+      const hasTimeout = Boolean(own('timeout'));
+
       req.on('socket', function handleRequestSocket(socket) {
         // default interval of sending ack packet is 1 minute
         // proxy agents (e.g. agent-base) may return a generic Duplex stream
@@ -9802,10 +10327,41 @@ const http2Transport = {
           socket.setKeepAlive(true, 1000 * 60);
         }
 
+        // follow-redirects adds `socket.destroy` as a timeout listener and never
+        // removes it (#11440). Count listeners before req.setTimeout runs (this
+        // handler fires first) and remove one on 'free' only if the count grew.
+        // A reused socket's 'socket' event fires on a later tick, so cleanup
+        // never touches a listener belonging to the next request.
+        if (!isNativeTransport && !isHttp2) {
+          const destroyListenersBefore = socket
+            .listeners('timeout')
+            .filter((fn) => fn === socket.destroy).length;
+
+          if (socket[kAxiosDestroyCleanup]) {
+            socket.removeListener('free', socket[kAxiosDestroyCleanup]);
+          }
+          socket[kAxiosDestroyCleanup] = function cleanupDestroyListener() {
+            const destroyListenersNow = this.listeners('timeout').filter(
+              (fn) => fn === this.destroy
+            ).length;
+            if (destroyListenersNow > destroyListenersBefore) {
+              this.removeListener('timeout', this.destroy);
+            }
+            delete this[kAxiosDestroyCleanup];
+          };
+          socket.once('free', socket[kAxiosDestroyCleanup]);
+        }
+
+        if (isFollowRedirectsTransport && !hasTimeout && typeof socket.setTimeout === 'function') {
+          // Reset the socket timeout for a possible `keep-alive` request.
+          socket.setTimeout(0);
+        }
+
         // Install one shared 'error' listener per socket. The symbol follows the
         // currently-active request as pooled sockets are reassigned (issue #10780).
         if (!socket[kAxiosSocketListener]) {
           socket.on('error', handleSocketError);
+          socket.on('free', releaseSocketOwner);
           socket[kAxiosSocketListener] = true;
         }
 
@@ -9862,8 +10418,9 @@ const http2Transport = {
         // And then these socket which be hang up will devouring CPU little by little.
         // ClientRequest.setTimeout will be fired on the specify milliseconds, and can make sure that abort() will be fired after connect.
         req.setTimeout(timeout, handleTimeout);
-      } else {
+      } else if (!isFollowRedirectsTransport) {
         // explicitly reset the socket timeout value for a possible `keep-alive` request
+        // (the follow-redirects transport does this in handleRequestSocket instead)
         req.setTimeout(0);
       }
 
@@ -10095,6 +10652,8 @@ function assertParamsAcyclic(params) {
 
 
 
+const { propertyIsEnumerable: mergeConfig_propertyIsEnumerable } = Object.prototype;
+
 const headersToObject = (thing) => (thing instanceof core_AxiosHeaders ? { ...thing } : thing);
 
 const ownEnumerableKeys = (thing) => {
@@ -10107,6 +10666,23 @@ const ownEnumerableKeys = (thing) => {
     );
   }
   return Object.keys(thing);
+};
+
+// The keys of ownEnumerableKeys({ ...a, ...b }) without copying `a` (the
+// instance defaults, on the request path) into a throwaway object first.
+// Only descriptors are inspected here, so collecting keys never runs config
+// getters, and getters on the skipped reserved keys never run at all. Keys
+// found only in `b`, including index-like keys, come after every key of `a`,
+// including its symbols. `a` is asked about each key of `b` again, so a Proxy
+// that reports inconsistent enumerability can have a key skipped or repeated.
+const ownEnumerableKeysOfBoth = (a, b) => {
+  const keys = ownEnumerableKeys(a);
+  const keysOfB = ownEnumerableKeys(b);
+  if (keys.length === 0) return keysOfB;
+  for (let i = 0, len = keysOfB.length; i < len; i++) {
+    if (!mergeConfig_propertyIsEnumerable.call(a, keysOfB[i])) keys.push(keysOfB[i]);
+  }
+  return keys;
 };
 
 // Copy params without recursive merges so the serializer remains responsible
@@ -10288,6 +10864,28 @@ const mergeMap = {
  * @returns {Object} New object resulting from merging config2 to config1
  */
 function mergeConfig(config1, config2) {
+  return mergeConfigs(config1, config2, false);
+}
+
+/**
+ * Merges two configs like mergeConfig and sets `url` on the result, for the
+ * url-first `axios(url, config)` shorthand. Neither config's `url` is read,
+ * so a getter or Proxy trap for it never runs, and the caller's config is
+ * never written to.
+ *
+ * @param {Object} config1
+ * @param {Object} config2
+ * @param {string} url
+ *
+ * @returns {Object} New object resulting from merging config2 to config1
+ */
+function mergeConfigWithUrl(config1, config2, url) {
+  const config = mergeConfigs(config1, config2, true);
+  config.url = url;
+  return config;
+}
+
+function mergeConfigs(config1, config2, skipUrl) {
   // eslint-disable-next-line no-param-reassign
   config1 = config1 || {};
   config2 = config2 || {};
@@ -10299,11 +10897,12 @@ function mergeConfig(config1, config2) {
   const config = Object.create(null);
   Object.defineProperty(config, 'hasOwnProperty', hasOwnPropertyDescriptor);
 
-  const keys = ownEnumerableKeys({ ...config1, ...config2 });
+  const keys = ownEnumerableKeysOfBoth(config1, config2);
 
   for (let i = 0, len = keys.length; i < len; i++) {
     const prop = keys[i];
     if (prop === '__proto__' || prop === 'constructor' || prop === 'prototype') continue;
+    if (skipUrl && prop === 'url') continue;
     const merge = utils.hasOwnProp(mergeMap, prop) ? mergeMap[prop] : mergeDeepProperties;
     const a = utils.hasOwnProp(config1, prop) ? config1[prop] : undefined;
     const b = utils.hasOwnProp(config2, prop) ? config2[prop] : undefined;
@@ -11226,6 +11825,30 @@ const test = (fn, ...args) => {
   }
 };
 
+/**
+ * Read the boundary parameter of a multipart/form-data Content-Type.
+ *
+ * @param {*} contentType The Content-Type header value
+ *
+ * @returns {string|undefined} The boundary, or undefined when the value is not
+ * multipart/form-data or has no non-empty boundary parameter
+ */
+const getMultipartBoundary = (contentType) => {
+  if (
+    !utils.isString(contentType) ||
+    !/^multipart\/form-data(?:\s*;|$)/i.test(contentType.trim())
+  ) {
+    return undefined;
+  }
+
+  const parameters = core_AxiosHeaders.parseParameters(contentType);
+
+  // An empty boundary names no boundary, the same as leaving the parameter out.
+  return utils.hasOwnProp(parameters, 'boundary') && parameters.boundary !== ''
+    ? parameters.boundary
+    : undefined;
+};
+
 // Marks a probe body's cancellation result as handled. Reads `then` once and
 // does not go through the global Promise or `Promise.prototype.catch`, so a
 // rejected cancellation from a custom body cannot surface as an unhandled
@@ -11532,14 +12155,7 @@ const factory = (env) => {
 
       const formContentType =
         utils.isSpecCompliantForm(data) && core_AxiosHeaders.from(own('headers')).getContentType();
-      let formBoundary;
-      if (
-        utils.isString(formContentType) &&
-        /^multipart\/form-data(?:\s*;|$)/i.test(formContentType.trim())
-      ) {
-        const parameters = core_AxiosHeaders.parseParameters(formContentType);
-        if (utils.hasOwnProp(parameters, 'boundary')) formBoundary = parameters.boundary;
-      }
+      const formBoundary = getMultipartBoundary(formContentType);
 
       if (
         utils.isSpecCompliantForm(data) &&
@@ -11667,21 +12283,20 @@ const factory = (env) => {
       // see https://github.com/cloudflare/workerd/issues/902
       const isCredentialsSupported = isRequestSupported && 'credentials' in Request.prototype;
 
-      // If data is FormData and Content-Type is multipart/form-data without boundary,
-      // delete it so fetch can set it correctly with the boundary
-      if (utils.isFormData(data)) {
-        const contentType = headers.getContentType();
-        if (
-          contentType &&
-          /^multipart\/form-data/i.test(contentType) &&
-          !/boundary=/i.test(contentType)
-        ) {
-          headers.delete('content-type');
-        }
+      // fetch writes a FormData body with its own boundary, so drop a Content-Type that
+      // does not name a non-empty multipart/form-data boundary (such as dispatchRequest's
+      // urlencoded default) and let fetch set it. A spec-compliant FormData with an
+      // explicit boundary was already serialized above.
+      if (utils.isFormData(data) && getMultipartBoundary(headers.getContentType()) === undefined) {
+        headers.delete('content-type');
       }
 
-      // Set User-Agent header if not already set (fetch defaults to 'node' in Node.js)
-      headers.set('User-Agent', 'axios/' + VERSION, false);
+      // Set User-Agent header if not already set (fetch defaults to 'node' in Node.js).
+      // Skipped in browsers and web workers: Firefox and Safari send a script-set
+      // User-Agent, which is not CORS-safelisted, so a cross-origin request would need a preflight.
+      if (!lib_platform.hasStandardBrowserEnv && !lib_platform.hasStandardBrowserWebWorkerEnv) {
+        headers.set('User-Agent', 'axios/' + VERSION, false);
+      }
 
       const safeFetchOptions =
         fetchOptions == null ? fetchOptions : Object.assign(Object.create(null), fetchOptions);
@@ -12274,7 +12889,16 @@ function dispatchRequest(_config) {
   config.data = transformData.call(config, config.transformRequest);
 
   if (['post', 'put', 'patch'].indexOf(config.method) !== -1) {
-    config.headers.setContentType('application/x-www-form-urlencoded', false);
+    const data = config.data;
+
+    // A Blob or File carries its own type; fetch and XHR would otherwise send
+    // the urlencoded default as an explicit header and override it.
+    config.headers.setContentType(
+      utils.isBlob(data) || utils.isFile(data)
+        ? data.type || 'application/octet-stream'
+        : 'application/x-www-form-urlencoded',
+      false
+    );
   }
 
   const adapter = adapters.getAdapter(config.adapter || lib_defaults.adapter, config);
@@ -12577,13 +13201,17 @@ class Axios {
     /*eslint no-param-reassign:0*/
     // Allow for axios('example/url'[, config]) a la fetch API
     if (typeof configOrUrl === 'string') {
-      config = config || {};
-      config.url = configOrUrl;
+      // The url goes on the freshly merged config, never on the caller's
+      // config, which may be shared between requests or frozen. The caller's
+      // own `url` is not read, since the url argument replaces it.
+      config = mergeConfigWithUrl(
+        this.defaults,
+        utils.isObject(config) || utils.isFunction(config) ? config : {},
+        configOrUrl
+      );
     } else {
-      config = configOrUrl || {};
+      config = mergeConfig(this.defaults, configOrUrl || {});
     }
-
-    config = mergeConfig(this.defaults, config);
 
     const { transitional, paramsSerializer, headers } = config;
 
@@ -12637,6 +13265,7 @@ class Axios {
       {
         baseUrl: Axios_validators.spelling('baseURL'),
         withXsrfToken: Axios_validators.spelling('withXSRFToken'),
+        serializeErrorResponse: Axios_validators.boolean,
       },
       true
     );
