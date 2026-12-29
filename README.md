@@ -20,13 +20,13 @@ This action installs [`duckdb`](https://github.com/duckdb/duckdb) with the versi
 ## 🚀 Example usage
 
 ```yaml
-uses: opt-nc/setup-duckdb-action@v1.3.0
+uses: opt-nc/setup-duckdb-action@v1.4.2
 with:
-  version: v2.0.0
+  version: v2.0.1
 ```
 
 ```yaml
-uses: opt-nc/setup-duckdb-action@v1.3.0
+uses: opt-nc/setup-duckdb-action@v1.4.2
 ```
 
 ## 📑 Related resources
